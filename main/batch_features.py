@@ -1,0 +1,734 @@
+"""Trace nuclei in breast FNA patches and export Wisconsin-style CSV rows."""
+
+import argparse
+import csv
+import fcntl
+import os
+import shutil
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+
+import numpy as np
+from PIL import Image, ImageDraw
+from scipy import ndimage
+
+from nuclear_features import FEATURES, measure, refine_snake, summarize, trace_interactively, validate_outline
+from outline_store import (
+    OUTLINE_FILENAME, PROJECT_DIR, archived_numbers, initialize, iter_outlines, load_outline,
+    replace_outline, save_outline,
+)
+
+
+DIAGNOSES = {"II": "B", "V": "M"}
+PATCH_LABELS = {
+    "I": "C1 — Insufficient",
+    "II": "C2 — Benign",
+    "III": "C3 — Atypical",
+    "IV": "C4 — Suspicious for malignancy",
+    "V": "C5 — Malignant",
+}
+STATISTICS = ("mean", "se", "worst")
+TEAM = ("Andreea", "Seb", "Ehsan", "Olivia")
+COLUMNS = ["Number", "ID", "Diagnosis"] + [
+    f"{feature}_{statistic}" for statistic in STATISTICS for feature in FEATURES
+]
+RESULTS_DIR = PROJECT_DIR / "results"
+
+
+class Preview:
+    def __init__(self, *, fullscreen):
+        import matplotlib.pyplot as plt
+
+        self.plt = plt
+        self.tracing = False
+        self.figure, (self.image, self.values) = plt.subplots(
+            1, 2, figsize=(14, 8), gridspec_kw={"width_ratios": (3, 2)},
+        )
+        if not self.figure.canvas.required_interactive_framework:
+            backend = plt.get_backend()
+            plt.close(self.figure)
+            raise ValueError(
+                f"Matplotlib backend {backend!r} cannot open a desktop window. "
+                "Run in a desktop terminal with an interactive backend "
+                "(for example, MPLBACKEND=MacOSX on macOS)."
+            )
+        self.figure.canvas.manager.set_window_title("Breast FNA feature extraction")
+        self.figure.subplots_adjust(left=0.025, right=0.975, bottom=0.065, top=0.88, wspace=0.06)
+        self.image.set_axes_locator(self.image_bounds)
+        self.image.set_anchor("W")
+        self.advance_text = self.figure.text(
+            0.975, 0.025, "", ha="right", va="bottom", fontsize=12,
+        )
+        self.image.set_axis_off()
+        self.values.set_axis_off()
+        self.image.set_title("Processing first patch…")
+        self.values.set_title("Feature values appear after extraction")
+        plt.show(block=False)
+        if fullscreen:
+            self.figure.canvas.manager.full_screen_toggle()
+        plt.pause(0.15)
+
+    def image_bounds(self, axes, renderer):
+        from matplotlib.transforms import Bbox
+
+        if self.tracing:
+            return Bbox.from_extents(0, 0, 1, 1)
+
+        # Reserve space for the current title and give the rest to the image.
+        width, height = self.figure.bbox.size
+        border = renderer.points_to_pixels(10)
+        title_height = axes.title.get_window_extent(renderer).height
+        title_pad = renderer.points_to_pixels(self.plt.rcParams["axes.titlepad"])
+        table_left = self.values.get_position(original=True).x0
+        return Bbox.from_extents(
+            border / width,
+            border / height,
+            table_left - border / width,
+            1 - (border + title_pad + title_height) / height,
+        )
+
+    def open(self):
+        return self.plt.fignum_exists(self.figure.number)
+
+    def trace(self, gray, refine, title):
+        self.tracing = True
+        self.image.set_anchor("C")
+        self.values.set_visible(False)
+        self.advance_text.set_text("")
+        return trace_interactively(
+            gray, refine, window_title=title, minimum_outlines=3,
+            axes=self.image, report_status=lambda text: print(text, flush=True),
+        )
+
+    def show(self, rgb, contours, summary, title, status, *, advance_prompt, editable=False):
+        if not self.open():
+            return False
+        self.tracing = False
+        self.image.set_anchor("W")
+        self.values.set_visible(True)
+        self.image.clear()
+        self.values.clear()
+        self.image.set_axis_off()
+        self.values.set_axis_off()
+        self.figure.canvas.manager.set_window_title(f"Patch · {title}")
+        self.image.set_title(title, fontsize=9)
+        self.advance_text.set_text(advance_prompt)
+        self.values.set_title(status, fontsize=10, wrap=True)
+        if rgb is not None:
+            self.image.imshow(rgb, aspect="equal")
+        for points in contours:
+            closed = np.vstack((points, points[0]))
+            self.image.plot(*closed.T, color="lime", linewidth=0.8)
+        if summary:
+            cells = [
+                [feature] + [f"{summary[f'{feature}_{name}']:.6g}" for name in STATISTICS]
+                for feature in FEATURES
+            ]
+            table = self.values.table(
+                cellText=cells, colLabels=["Feature", "Mean", "SE", "Worst"],
+                cellLoc="right", colWidths=[0.35, 0.2, 0.2, 0.2], loc="center",
+            )
+            table.auto_set_font_size(False)
+            table.set_fontsize(9)
+            table.scale(1, 1.5)
+        if not editable:
+            return self.wait_for_enter()
+        from matplotlib.widgets import Button
+
+        button_axes = self.figure.add_axes([0.78, 0.10, 0.17, 0.05])
+        button = Button(button_axes, "Edit outlines")
+        try:
+            return self.wait_for_enter(button)
+        finally:
+            button.disconnect_events()
+            button_axes.remove()
+
+    def wait_for_enter(self, edit_button=None):
+        canvas = self.figure.canvas
+        edit = False
+
+        def begin_edit(_):
+            nonlocal edit
+            edit = True
+            canvas.stop_event_loop()
+
+        def advance(event):
+            if event.key == "enter":
+                canvas.stop_event_loop()
+
+        key_handler = canvas.mpl_connect("key_press_event", advance)
+        close_handler = canvas.mpl_connect("close_event", lambda _: canvas.stop_event_loop())
+        edit_handler = edit_button.on_clicked(begin_edit) if edit_button else None
+        try:
+            canvas.draw_idle()
+            canvas.start_event_loop(0)
+        finally:
+            canvas.mpl_disconnect(key_handler)
+            canvas.mpl_disconnect(close_handler)
+            if edit_handler is not None:
+                edit_button.disconnect(edit_handler)
+        return edit
+
+    def edit_contours(self, rgb, gray, contours, title):
+        """Let the user move, add, or delete outlines before validating and saving."""
+        from matplotlib.widgets import Button
+
+        canvas = self.figure.canvas
+        canvas.manager.set_window_title(f"Edit outlines · {title}")
+        self.image.clear()
+        self.values.clear()
+        self.image.set_axis_off()
+        self.values.set_axis_off()
+        self.image.set_title(title, fontsize=9)
+        self.image.imshow(rgb, aspect="equal")
+        self.advance_text.set_text("")
+        edit_instructions = "Click a green point to select its outline.\nDrag the point to adjust the shape."
+        draw_instructions = (
+            "Click around a nucleus, then press Enter to add it.\n"
+            "Right-click to undo the last point.\n"
+            "Click Finish outline to leave drawing mode."
+        )
+        instructions = self.values.text(
+            0.05, 0.65, edit_instructions,
+            transform=self.values.transAxes, wrap=True,
+        )
+        edited = []
+        lines = []
+        draft = None
+        draft_line, = self.image.plot([], [], color="red", linestyle="None", marker="+", markersize=6)
+        selected = None
+        dragging = None
+        result = None
+        limit = np.array(gray.shape[::-1]) - 1
+
+        def add_contour(contour):
+            points = np.array(contour, dtype=float, copy=True)
+            edited.append(points)
+            closed = np.vstack((points, points[0]))
+            line, = self.image.plot(*closed.T, color="lime", linewidth=0.8, marker=".", markersize=4)
+            lines.append(line)
+
+        for contour in contours:
+            add_contour(contour)
+
+        def highlight(index):
+            nonlocal selected
+            if selected is not None:
+                lines[selected].set_color("lime")
+            selected = index
+            if selected is not None:
+                lines[selected].set_color("yellow")
+            canvas.draw_idle()
+
+        def select(event):
+            nonlocal dragging
+            if event.inaxes is not self.image:
+                return
+            if draft is not None:
+                if event.button == 1:
+                    draft.append(np.clip([event.xdata, event.ydata], 0, limit))
+                elif event.button == 3 and draft:
+                    draft.pop()
+                draft_line.set_data(*np.asarray(draft).reshape(-1, 2).T)
+                canvas.draw_idle()
+                return
+            if event.button != 1 or not edited:
+                return
+            distances = [
+                np.linalg.norm(self.image.transData.transform(points) - [event.x, event.y], axis=1)
+                for points in edited
+            ]
+            outline = int(np.argmin([distance.min() for distance in distances]))
+            vertex = int(np.argmin(distances[outline]))
+            if distances[outline][vertex] <= 12:
+                dragging = outline, vertex
+                highlight(outline)
+            else:
+                highlight(None)
+
+        def move(event):
+            if dragging is None or event.inaxes is not self.image:
+                return
+            outline, vertex = dragging
+            points = edited[outline]
+            points[vertex] = np.clip([event.xdata, event.ydata], 0, limit)
+            lines[outline].set_data(*np.vstack((points, points[0])).T)
+            canvas.draw_idle()
+
+        def release(_):
+            nonlocal dragging
+            dragging = None
+
+        def clear_draft(message):
+            draft.clear()
+            draft_line.set_data([], [])
+            instructions.set_text(message)
+            canvas.draw_idle()
+
+        def stop_drawing():
+            nonlocal draft
+            draft = None
+            add_button.label.set_text("Add outline")
+            delete_button.label.set_text("Delete outline")
+            instructions.set_text(edit_instructions)
+            canvas.draw_idle()
+
+        def finish_outline():
+            if len(draft) < 3:
+                instructions.set_text("Click at least three points, then finish the outline.")
+                canvas.draw_idle()
+                return False
+            message = "Outline added."
+            try:
+                points = refine_snake(gray, draft)
+                measure(gray, points)
+            except ValueError:
+                try:
+                    points = validate_outline(draft, gray.shape)
+                    measure(gray, points)
+                except ValueError as error:
+                    instructions.set_text(f"{error}\nRight-click to remove a point or discard the draft.")
+                    canvas.draw_idle()
+                    return False
+                message = "Refinement failed. Review the hand-drawn outline before saving."
+            add_contour(points)
+            clear_draft(f"{message}\n{draw_instructions}")
+            return True
+
+        def start_or_finish(_):
+            nonlocal draft, dragging
+            if draft is not None:
+                if not draft or finish_outline():
+                    stop_drawing()
+                return
+            draft = []
+            dragging = None
+            highlight(None)
+            add_button.label.set_text("Finish outline")
+            delete_button.label.set_text("Discard draft")
+            instructions.set_text(draw_instructions)
+            canvas.draw_idle()
+
+        def delete_or_discard(_):
+            nonlocal selected, dragging
+            if draft is not None:
+                clear_draft(draw_instructions)
+            elif selected is not None:
+                lines.pop(selected).remove()
+                edited.pop(selected)
+                selected = None
+                dragging = None
+                instructions.set_text(f"Outline deleted. {len(edited)} nuclei in this patch.")
+            else:
+                instructions.set_text("Click a green point to select the outline to delete.")
+            canvas.draw_idle()
+
+        def drawing_key(event):
+            if draft is not None and event.key == "enter":
+                finish_outline()
+            elif draft is not None and event.key == "escape":
+                clear_draft(draw_instructions)
+
+        def save(_):
+            nonlocal result
+            if draft is not None:
+                instructions.set_text("Click Finish outline to leave drawing mode before saving.")
+                canvas.draw_idle()
+                return
+            try:
+                summary = summarize([measure(gray, contour) for contour in edited])
+            except ValueError as error:
+                instructions.set_text(f"{error}\nAdjust the outline before saving.")
+                canvas.draw_idle()
+                return
+            result = edited, summary
+            canvas.stop_event_loop()
+
+        buttons = []
+        for x, y, label, callback in [
+            (0.63, 0.38, "Add outline", start_or_finish),
+            (0.82, 0.38, "Delete outline", delete_or_discard),
+            (0.63, 0.30, "Save changes", save),
+            (0.82, 0.30, "Cancel", lambda _: canvas.stop_event_loop()),
+        ]:
+            axes = self.figure.add_axes([x, y, 0.15, 0.055])
+            button = Button(axes, label)
+            buttons.append((axes, button, button.on_clicked(callback)))
+        add_button, delete_button = buttons[0][1], buttons[1][1]
+        handlers = [
+            canvas.mpl_connect("button_press_event", select),
+            canvas.mpl_connect("motion_notify_event", move),
+            canvas.mpl_connect("button_release_event", release),
+            canvas.mpl_connect("key_press_event", drawing_key),
+            canvas.mpl_connect("close_event", lambda _: canvas.stop_event_loop()),
+        ]
+        try:
+            canvas.draw_idle()
+            canvas.start_event_loop(0)
+        finally:
+            for handler in handlers:
+                canvas.mpl_disconnect(handler)
+            for axes, button, handler in buttons:
+                button.disconnect(handler)
+                button.disconnect_events()
+                axes.remove()
+        return result
+
+
+@contextmanager
+def lock_results(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def create_team_files(directory):
+    paths = {name: directory / f"{name}.csv" for name in TEAM}
+    with lock_results(directory):
+        for path in paths.values():
+            with path.open("a+", newline="", encoding="utf-8") as output:
+                if output.tell() == 0:
+                    csv.writer(output).writerow(COLUMNS)
+    return paths
+
+
+def feature_rows(path, image_numbers):
+    with path.open(newline="", encoding="utf-8") as stream:
+        reader = csv.DictReader(stream, strict=True)
+        if reader.fieldnames != COLUMNS:
+            raise ValueError(f"Unexpected feature CSV header in {path}.")
+        for row in reader:
+            if None in row or None in row.values() or not row["ID"]:
+                raise ValueError(f"Incomplete feature row at line {reader.line_num} in {path}.")
+            number = image_numbers.get(row["ID"])
+            if number is None or row["Number"] != str(number):
+                raise ValueError(
+                    f"Patch numbering disagrees with {path} at line {reader.line_num}. "
+                    "Use the same complete patches folder for every team member."
+                )
+            yield row
+
+
+def completed_numbers(paths, image_numbers):
+    return {int(row["Number"]) for path in paths for row in feature_rows(path, image_numbers)}
+
+
+def outlined_image_path(number, image_id):
+    return RESULTS_DIR / "saved_outlines" / f"{number:04d}_{Path(image_id).stem}.png"
+
+
+def draw_outlined_image(rgb, contours):
+    """Draw accepted nuclear contours onto a full-resolution copy of the patch."""
+    image = Image.fromarray(rgb)
+    drawing = ImageDraw.Draw(image)
+    for contour in contours:
+        points = [tuple(point) for point in np.rint(contour).astype(int)]
+        drawing.line(points + [points[0]], fill=(0, 255, 0), width=2)
+    return image
+
+
+def save_outlined_image(rgb, contours, number, image_id):
+    destination = outlined_image_path(number, image_id)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        return destination
+
+    temporary = NamedTemporaryFile(dir=destination.parent, suffix=".png", delete=False)
+    temporary_path = Path(temporary.name)
+    try:
+        with temporary:
+            draw_outlined_image(rgb, contours).save(temporary, format="PNG")
+        temporary_path.replace(destination)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+    return destination
+
+
+def save_outline_edit(archive, csv_path, image_numbers, stored, row, rgb, contours):
+    """Replace the archived points and their image and feature exports for one patch."""
+    number = row["Number"]
+    destination = outlined_image_path(number, stored.image_id)
+    with lock_results(archive.parent):
+        if load_outline(archive, number) != stored:
+            return False
+        rows = [existing for existing in feature_rows(csv_path, image_numbers) if int(existing["Number"]) != number]
+        rows.append(row)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=archive.parent, prefix=".outline-edit-") as work:
+            staged_png = Path(work) / "outlined.png"
+            staged_csv = Path(work) / "features.csv"
+            draw_outlined_image(rgb, contours).save(staged_png)
+            with staged_csv.open("w", newline="", encoding="utf-8") as output:
+                writer = csv.DictWriter(output, fieldnames=COLUMNS)
+                writer.writeheader()
+                writer.writerows(sorted(rows, key=lambda existing: int(existing["Number"])))
+
+            updates = [(staged_png, destination), (staged_csv, csv_path)]
+            backups = {}
+            for index, (staged, target) in enumerate(updates):
+                if target.exists():
+                    backup = Path(work) / f"original_{index}"
+                    shutil.copy2(target, backup)
+                    shutil.copymode(target, staged)
+                    backups[target] = backup
+
+            replaced = []
+            try:
+                for staged, target in updates:
+                    staged.replace(target)
+                    replaced.append(target)
+                replace_outline(archive, number, stored.image_id, contours)
+            except BaseException:
+                for target in reversed(replaced):
+                    if target in backups:
+                        backups[target].replace(target)
+                    else:
+                        target.unlink(missing_ok=True)
+                raise
+    return True
+
+
+def recalculate_features(archive, paths, images, image_numbers):
+    """Replace feature rows for archived patches while retaining older rows without contours."""
+    with lock_results(archive.parent):
+        archived = archived_numbers(archive)
+        if not archived:
+            print(f"No saved outlines in {archive}.")
+            return 0
+
+        updated = {}
+        changed = set()
+        retained = 0
+        for name, path in paths.items():
+            rows = list(feature_rows(path, image_numbers))
+            updated[name] = [row for row in rows if int(row["Number"]) not in archived]
+            retained += len(updated[name])
+            if len(rows) != len(updated[name]):
+                changed.add(name)
+        for number, stored in iter_outlines(archive):
+            if image_numbers.get(stored.image_id) != number or stored.annotator not in paths:
+                raise ValueError(f"Stored outline for image {number} does not match the patch or team.")
+            path = images[number - 1]
+            try:
+                with Image.open(path) as image:
+                    gray = np.asarray(image.convert("L"), dtype=float)
+                summary = summarize([measure(gray, contour) for contour in stored.contours])
+            except (OSError, ValueError) as error:
+                raise ValueError(f"Could not recalculate image {number} ({stored.image_id}). {error}") from error
+            diagnosis = DIAGNOSES.get(path.parent.name, "")
+            updated[stored.annotator].append({"Number": number, "ID": stored.image_id, "Diagnosis": diagnosis, **summary})
+            changed.add(stored.annotator)
+
+        # Calculate and stage every update before replacing any of the team CSVs.
+        with TemporaryDirectory(dir=archive.parent, prefix=".recalculate-") as temporary:
+            for name in sorted(changed):
+                staged = Path(temporary) / paths[name].name
+                with staged.open("w", newline="", encoding="utf-8") as output:
+                    writer = csv.DictWriter(output, fieldnames=COLUMNS)
+                    writer.writeheader()
+                    writer.writerows(sorted(updated[name], key=lambda row: int(row["Number"])))
+            for name in sorted(changed):
+                (Path(temporary) / paths[name].name).replace(paths[name])
+    print(f"Recalculated {len(archived)} archived patches. Kept {retained} existing rows without saved outlines.")
+    return 0
+
+
+def format_ranges(numbers):
+    ranges = []
+    for number in sorted(numbers):
+        if ranges and number == ranges[-1][1] + 1:
+            ranges[-1][1] = number
+        else:
+            ranges.append([number, number])
+    return ", ".join(str(start) if start == end else f"{start}–{end}" for start, end in ranges) or "None"
+
+
+def ask_assignment(image_count, completed):
+    print(f"Images already labelled: {format_ranges(completed)}", flush=True)
+    names = {name.casefold(): name for name in TEAM}
+    while True:
+        name = names.get(input(f"Your name ({', '.join(TEAM)}): ").strip().casefold())
+        if name is not None:
+            break
+        print("Enter one of the four team names.")
+    while True:
+        selection = input(f"Inclusive image range (1–{image_count}, e.g. 1-25): ").replace("–", "-")
+        try:
+            start, end = map(int, selection.split("-"))
+        except ValueError:
+            print("Enter two image numbers separated by a hyphen, such as 1-25.")
+            continue
+        if 1 <= start <= end <= image_count:
+            return name, start, end
+        print(f"Choose a start and end between 1 and {image_count}, with the start first.")
+
+
+def run(args):
+    images = sorted(
+        image for image in args.patches.rglob("*")
+        if image.is_file() and image.suffix.lower() == ".png"
+    )
+    if not images:
+        raise ValueError(f"No matching PNG images found under {args.patches}")
+    image_ids = [path.relative_to(args.patches).as_posix() for path in images]
+    image_numbers = {image_id: number for number, image_id in enumerate(image_ids, 1)}
+    paths = create_team_files(RESULTS_DIR)
+    archive = RESULTS_DIR / OUTLINE_FILENAME
+    with lock_results(RESULTS_DIR):
+        initialize(archive)
+    if args.recalculate:
+        return recalculate_features(archive, paths, images, image_numbers)
+    with lock_results(RESULTS_DIR):
+        completed = completed_numbers(paths.values(), image_numbers)
+    name, start, end = ask_assignment(len(images), completed)
+    with lock_results(RESULTS_DIR):
+        completed = completed_numbers(paths.values(), image_numbers)
+        archived = archived_numbers(archive)
+    pending = [
+        number for number in range(start, end + 1)
+        if (number not in completed or number in archived)
+        and (not args.binary_only or images[number - 1].parent.name in DIAGNOSES)
+    ]
+    if not pending:
+        print(f"Reached the end of your image range ({start}–{end}). No matching patches to trace or review.")
+        return 0
+
+    output_path = paths[name]
+    preview = Preview(fullscreen=not args.windowed)
+    saved = edited_count = failed = 0
+    print(f"Saving new feature rows to {output_path}. Patches to trace or review: {len(pending)}.", flush=True)
+    try:
+        for index in pending:
+            if not preview.open():
+                break
+            with lock_results(RESULTS_DIR):
+                already_saved = index in completed_numbers(paths.values(), image_numbers)
+                stored = load_outline(archive, index)
+            if already_saved and stored is None:
+                continue
+            path, image_id = images[index - 1], image_ids[index - 1]
+            if stored and (stored.image_id != image_id or stored.annotator not in paths):
+                raise ValueError(f"Stored outline for image {index} does not match the patch or team.")
+            diagnosis = DIAGNOSES.get(path.parent.name, "")
+            patch_label = PATCH_LABELS.get(path.parent.name, "Unknown")
+            rgb, contours, summary = None, [], None
+            try:
+                with Image.open(path) as image:
+                    rgb = np.asarray(image.convert("RGB"))
+                    gray = np.asarray(image.convert("L"), dtype=float)
+                if stored:
+                    print(f"[{index}/{len(images)}] Reusing archived outlines: {image_id}", flush=True)
+                    contours = stored.contours
+                else:
+                    print(f"[{index}/{len(images)}] Waiting for outlines: {image_id}", flush=True)
+                    gradients = (ndimage.sobel(gray, axis=1) / 8, ndimage.sobel(gray, axis=0) / 8)
+                    contours = preview.trace(
+                        gray, lambda outline: refine_snake(gray, outline, gradients=gradients),
+                        title=f"Trace nuclei · {index}/{len(images)} · {path.name}",
+                    )
+                    if not preview.open():
+                        break
+                summary = summarize([measure(gray, contour) for contour in contours])
+                status = f"{len(contours)} nuclei measured"
+                if stored:
+                    status = f"Saved outlines by {stored.annotator} · {status}"
+            except (OSError, ValueError) as error:
+                status = str(error)
+                failed += 1
+                print(f"[{index}/{len(images)}] {image_id}: {status}", flush=True)
+            else:
+                if already_saved:
+                    save_outlined_image(rgb, contours, index, image_id)
+                else:
+                    with lock_results(RESULTS_DIR):
+                        if index in completed_numbers(paths.values(), image_numbers):
+                            status = f"Image {index} was already saved by another run."
+                        else:
+                            if stored is None:
+                                if load_outline(archive, index) is not None:
+                                    raise ValueError(f"Image {index} was archived by another run. Restart to reuse its outlines.")
+                                save_outline(archive, index, image_id, name, contours)
+                            save_outlined_image(rgb, contours, index, image_id)
+                            csv_path = paths[stored.annotator] if stored else output_path
+                            with csv_path.open("a", newline="", encoding="utf-8") as output:
+                                writer = csv.DictWriter(output, fieldnames=COLUMNS)
+                                writer.writerow({"Number": index, "ID": image_id, "Diagnosis": diagnosis, **summary})
+                            if stored is None:
+                                stored = load_outline(archive, index)
+                            saved += 1
+            advance_prompt = (
+                "Reached the end of your image range. Press Enter to close."
+                if index == pending[-1] else "Press Enter for the next patch"
+            )
+            title = f"{index}/{len(images)} · {path.name}"
+            while preview.show(
+                rgb, contours, summary, title,
+                f"Dataset patch label: {patch_label}\n{status}",
+                advance_prompt=advance_prompt, editable=stored is not None and summary is not None,
+            ):
+                if not preview.open():
+                    break
+                edit = preview.edit_contours(rgb, gray, contours, title)
+                if edit is None:
+                    continue
+                edited, updated_summary = edit
+                row = {"Number": index, "ID": image_id, "Diagnosis": diagnosis, **updated_summary}
+                try:
+                    replaced = save_outline_edit(
+                        archive, paths[stored.annotator], image_numbers, stored, row, rgb, edited,
+                    )
+                except (OSError, ValueError, csv.Error, sqlite3.Error) as error:
+                    status = f"Could not save outline edits. {error}"
+                    continue
+                if replaced:
+                    contours, summary = edited, updated_summary
+                    stored = stored._replace(contours=[contour.tolist() for contour in edited])
+                    status = f"Outline changes saved · {len(contours)} nuclei measured"
+                    edited_count += 1
+                else:
+                    stored = load_outline(archive, index)
+                    if stored is None:
+                        status = "The archived outlines were removed during editing."
+                    else:
+                        contours = stored.contours
+                        summary = summarize([measure(gray, contour) for contour in contours])
+                        status = "Another run saved edits. Showing its latest outlines."
+
+        else:
+            print(f"Reached the end of your image range ({start}–{end}).")
+    finally:
+        if preview.open():
+            preview.plt.close(preview.figure)
+    print(f"Saved {saved} new feature rows and edited {edited_count} saved patches. Unprocessed due to errors: {failed}.")
+    return 1 if failed and not saved else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--patches", type=Path, default=PROJECT_DIR / "data",
+                        help="Folder containing the PNG patches (default: data/)")
+    # Accept existing manual commands now that tracing is the default.
+    parser.add_argument("--manual", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--windowed", action="store_true", help="Open tracing in a regular desktop window")
+    parser.add_argument("--binary-only", action="store_true", help="Process only C2 (II) and C5 (V) patches")
+    parser.add_argument("--recalculate", action="store_true",
+                        help="Update team CSVs from every saved outline without opening the tracing window")
+    args = parser.parse_args()
+    if args.recalculate and args.binary_only:
+        parser.error("--recalculate processes the full archive. Omit --binary-only.")
+    try:
+        return run(args)
+    except EOFError:
+        parser.exit(1, "No assignment entered. Run the program in an interactive terminal.\n")
+    except (OSError, ValueError, csv.Error, sqlite3.Error) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
