@@ -19,7 +19,7 @@
 
 5. To edit a saved patch, include it in your range and click **Edit outlines**. You can drag points, select and delete an outline, or add outlines. Press **Enter** to add each new outline, then click **Finish outline** and **Save changes**.
 
-6. Each teammate's measurements go into their own CSV, such as `results/Andreea.csv`, with one row per finished image. The programme stores the accepted outline coordinates in `results/nucleus_outlines.sqlite3` and saves a PNG preview in `results/saved_outlines/`. Saving the coordinates lets you reuse the same outlines when a feature formula changes.
+6. Each teammate's measurements go into their own CSV, such as `results/Andreea.csv`, with one row per finished image. The `Diagnosis` column holds the dataset's `C1`–`C5` patch label. The programme stores the accepted outline coordinates in `results/nucleus_outlines.sqlite3` and saves a PNG preview in `results/saved_outlines/`. Saving the coordinates lets you reuse the same outlines when a feature formula changes.
 
 7. If you change a feature formula, run this command to update the team CSVs using the saved outlines.
 

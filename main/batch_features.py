@@ -21,14 +21,15 @@ from outline_store import (
 )
 
 
-DIAGNOSES = {"II": "B", "V": "M"}
 PATCH_LABELS = {
-    "I": "C1 — Insufficient",
-    "II": "C2 — Benign",
-    "III": "C3 — Atypical",
-    "IV": "C4 — Suspicious for malignancy",
-    "V": "C5 — Malignant",
+    "I": ("C1", "Insufficient"),
+    "II": ("C2", "Benign"),
+    "III": ("C3", "Atypical"),
+    "IV": ("C4", "Suspicious for malignancy"),
+    "V": ("C5", "Malignant"),
 }
+DIAGNOSES = {folder: label for folder, (label, _) in PATCH_LABELS.items()}
+BINARY_DIAGNOSES = {"C2", "C5"}
 STATISTICS = ("mean", "se", "worst")
 TEAM = ("Andreea", "Seb", "Ehsan", "Olivia")
 COLUMNS = ["Number", "ID", "Diagnosis"] + [
@@ -419,6 +420,38 @@ def completed_numbers(paths, image_numbers):
     return {int(row["Number"]) for path in paths for row in feature_rows(path, image_numbers)}
 
 
+def replace_feature_csvs(directory, updates):
+    """Stage every updated CSV before replacing any of the team's files."""
+    if not updates:
+        return
+    with TemporaryDirectory(dir=directory, prefix=".feature-csvs-") as temporary:
+        for path, rows in updates.items():
+            staged = Path(temporary) / path.name
+            with staged.open("w", newline="", encoding="utf-8") as output:
+                writer = csv.DictWriter(output, fieldnames=COLUMNS)
+                writer.writeheader()
+                writer.writerows(rows)
+            shutil.copymode(path, staged)
+        for path in updates:
+            (Path(temporary) / path.name).replace(path)
+
+
+def update_diagnosis_labels(directory, paths, image_numbers):
+    """Update older CSV labels using each saved patch ID's category folder."""
+    updates = {}
+    for path in paths:
+        rows = list(feature_rows(path, image_numbers))
+        changed = False
+        for row in rows:
+            diagnosis = DIAGNOSES.get(Path(row["ID"]).parent.name)
+            if diagnosis is not None and row["Diagnosis"] != diagnosis:
+                row["Diagnosis"] = diagnosis
+                changed = True
+        if changed:
+            updates[path] = rows
+    replace_feature_csvs(directory, updates)
+
+
 def outlined_image_path(number, image_id):
     return RESULTS_DIR / "saved_outlines" / f"{number:04d}_{Path(image_id).stem}.png"
 
@@ -525,16 +558,10 @@ def recalculate_features(archive, paths, images, image_numbers):
             updated[stored.annotator].append({"Number": number, "ID": stored.image_id, "Diagnosis": diagnosis, **summary})
             changed.add(stored.annotator)
 
-        # Calculate and stage every update before replacing any of the team CSVs.
-        with TemporaryDirectory(dir=archive.parent, prefix=".recalculate-") as temporary:
-            for name in sorted(changed):
-                staged = Path(temporary) / paths[name].name
-                with staged.open("w", newline="", encoding="utf-8") as output:
-                    writer = csv.DictWriter(output, fieldnames=COLUMNS)
-                    writer.writeheader()
-                    writer.writerows(sorted(updated[name], key=lambda row: int(row["Number"])))
-            for name in sorted(changed):
-                (Path(temporary) / paths[name].name).replace(paths[name])
+        replace_feature_csvs(archive.parent, {
+            paths[name]: sorted(updated[name], key=lambda row: int(row["Number"]))
+            for name in sorted(changed)
+        })
     print(f"Recalculated {len(archived)} archived patches. Kept {retained} existing rows without saved outlines.")
     return 0
 
@@ -582,6 +609,7 @@ def run(args):
     archive = RESULTS_DIR / OUTLINE_FILENAME
     with lock_results(RESULTS_DIR):
         initialize(archive)
+        update_diagnosis_labels(RESULTS_DIR, paths.values(), image_numbers)
     if args.recalculate:
         return recalculate_features(archive, paths, images, image_numbers)
     with lock_results(RESULTS_DIR):
@@ -593,7 +621,7 @@ def run(args):
     pending = [
         number for number in range(start, end + 1)
         if (number not in completed or number in archived)
-        and (not args.binary_only or images[number - 1].parent.name in DIAGNOSES)
+        and (not args.binary_only or DIAGNOSES.get(images[number - 1].parent.name) in BINARY_DIAGNOSES)
     ]
     if not pending:
         print(f"Reached the end of your image range ({start}–{end}). No matching patches to trace or review.")
@@ -615,8 +643,8 @@ def run(args):
             path, image_id = images[index - 1], image_ids[index - 1]
             if stored and (stored.image_id != image_id or stored.annotator not in paths):
                 raise ValueError(f"Stored outline for image {index} does not match the patch or team.")
-            diagnosis = DIAGNOSES.get(path.parent.name, "")
-            patch_label = PATCH_LABELS.get(path.parent.name, "Unknown")
+            diagnosis, description = PATCH_LABELS.get(path.parent.name, ("", "Unknown"))
+            patch_label = f"{diagnosis} — {description}" if diagnosis else description
             rgb, contours, summary = None, [], None
             try:
                 with Image.open(path) as image:
