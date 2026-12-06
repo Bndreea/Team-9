@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -238,9 +239,126 @@ def summarize(rows, worst_count=3):
     }
 
 
+@contextmanager
+def image_colour_toggle(image, gray, rgb):
+    """Place a colour toggle beside the image and switch the displayed pixels in place."""
+    if rgb is None:
+        yield
+        return
+
+    from matplotlib.transforms import Bbox
+    from matplotlib.widgets import Button
+
+    image_axes = image.axes
+    figure = image_axes.figure
+    original_locator = image_axes.get_axes_locator()
+
+    def button_bounds(_, renderer):
+        margin, width, height = renderer.points_to_pixels(np.array([6, 21, 84]))
+        box = Bbox.from_bounds(
+            figure.bbox.width - margin - width, figure.bbox.height - margin - height,
+            width, height,
+        )
+        return figure.transFigure.inverted().transform_bbox(box)
+
+    def image_bounds(axes, renderer):
+        bounds = (
+            original_locator(axes, renderer)
+            if original_locator else axes.get_position(original=True)
+        )
+        gap = renderer.points_to_pixels(6) / figure.bbox.width
+        right = min(bounds.x1, button_bounds(None, renderer).x0 - gap)
+        return Bbox.from_extents(bounds.x0, bounds.y0, right, bounds.y1)
+
+    image_axes.set_axes_locator(image_bounds)
+    button_axes = figure.add_axes([0, 0, 0, 0], axes_locator=button_bounds)
+    colour = image.get_array().ndim == 3
+    button = Button(button_axes, "Black and white" if colour else "Colour")
+    button.label.set_rotation(90)
+    button.label.set_fontsize(9)
+
+    def toggle(_):
+        nonlocal colour
+        colour = not colour
+        image.set_data(rgb if colour else gray)
+        button.label.set_text("Black and white" if colour else "Colour")
+        figure.canvas.draw_idle()
+
+    handler = button.on_clicked(toggle)
+    try:
+        yield
+    finally:
+        button.disconnect(handler)
+        button.disconnect_events()
+        button_axes.remove()
+        image_axes.set_axes_locator(original_locator)
+
+
+def wait_for_trace_input(axes, handle):
+    """Wait for tracing input while keeping other figure controls interactive."""
+    canvas = axes.figure.canvas
+    handlers = [
+        canvas.mpl_connect("button_press_event", handle),
+        canvas.mpl_connect("key_press_event", handle),
+        canvas.mpl_connect("close_event", lambda _: canvas.stop_event_loop()),
+    ]
+    try:
+        canvas.draw_idle()
+        canvas.start_event_loop(0)
+    finally:
+        for handler in handlers:
+            canvas.mpl_disconnect(handler)
+
+
+def collect_trace_points(axes):
+    """Collect red-cross points on the image, ignoring clicks on other controls."""
+    canvas = axes.figure.canvas
+    points = []
+    markers, = axes.plot([], [], "r+", linestyle="None")
+
+    def handle(event):
+        key_event = event.name == "key_press_event"
+        if not key_event and event.inaxes is not axes:
+            return
+        if (key_event and event.key in ("enter", "escape")) or (not key_event and event.button == 2):
+            canvas.stop_event_loop()
+            return
+        if (key_event and event.key in ("delete", "backspace")) or (not key_event and event.button == 3):
+            if points:
+                points.pop()
+        elif event.inaxes is axes and (
+            (key_event and event.key is not None) or (not key_event and event.button == 1)
+        ):
+            points.append((event.xdata, event.ydata))
+        markers.set_data(*np.asarray(points).reshape(-1, 2).T)
+        canvas.draw_idle()
+
+    try:
+        wait_for_trace_input(axes, handle)
+    finally:
+        markers.remove()
+    return points
+
+
+def accept_trace(axes):
+    """Read the contour review decision while allowing colour toggles."""
+    accepted = False
+
+    def handle(event):
+        nonlocal accepted
+        if event.name == "key_press_event":
+            accepted = True
+        elif event.inaxes is not axes:
+            return
+        axes.figure.canvas.stop_event_loop()
+
+    wait_for_trace_input(axes, handle)
+    return accepted
+
+
 def trace_interactively(
     gray, refine, window_title="Trace nuclei", minimum_outlines=0, *,
-    axes=None, report_status=None,
+    axes=None, report_status=None, rgb=None,
 ):
     """Collect hand-drawn outlines, show snake refinements, and return accepted contours."""
     import matplotlib.pyplot as plt
@@ -253,7 +371,9 @@ def trace_interactively(
         axes.clear()
         axes.set_axis_off()
     figure.canvas.manager.set_window_title(window_title)
-    axes.imshow(gray, cmap="gray", vmin=0, vmax=255, aspect="equal")
+    displayed = axes.imshow(gray, cmap="gray", vmin=0, vmax=255, aspect="equal")
+    if owns_window:
+        figure.show()
 
     def show_status(text):
         """Show tracing feedback above the image or send it to the caller's handler."""
@@ -264,60 +384,61 @@ def trace_interactively(
 
     outlines = []
     notice = ""
-    while plt.fignum_exists(figure.number):
-        progress = (
-            f"Accepted {len(outlines)} nuclei · At least {minimum_outlines} needed"
-            if minimum_outlines else f"Accepted {len(outlines)} nuclei"
-        )
-        if len(outlines) >= minimum_outlines:
-            instructions = "Click around another nucleus, or press Enter with no points to finish."
-        else:
-            instructions = "Click around a nucleus, then press Enter to refine."
-        show_status(f"{notice}{progress}\n{instructions}")
-        figure.canvas.draw_idle()
-        clicks = figure.ginput(n=-1, timeout=0)
-        if not plt.fignum_exists(figure.number):
-            break
-        if not clicks:
+    with image_colour_toggle(displayed, gray, rgb):
+        while plt.fignum_exists(figure.number):
+            progress = (
+                f"Accepted {len(outlines)} nuclei · At least {minimum_outlines} needed"
+                if minimum_outlines else f"Accepted {len(outlines)} nuclei"
+            )
             if len(outlines) >= minimum_outlines:
+                instructions = "Click around another nucleus, or press Enter with no points to finish."
+            else:
+                instructions = "Click around a nucleus, then press Enter to refine."
+            show_status(f"{notice}{progress}\n{instructions}")
+            figure.canvas.draw_idle()
+            clicks = collect_trace_points(axes)
+            if not plt.fignum_exists(figure.number):
                 break
-            notice = "Patch still open. Click around a nucleus first.\n"
-            continue
-        notice = ""
-        closed = np.asarray([*clicks, clicks[0]])
-        rough_line, = axes.plot(*closed.T, color="cyan", linestyle="--", marker=".")
-        show_status("Refining outline…")
-        figure.canvas.draw()
-        try:
-            points = refine(clicks)
-            measure(gray, points)
-        except ValueError as error:
-            try:
-                points = validate_outline(clicks, gray.shape)
-                measure(gray, points)
-            except ValueError as outline_error:
-                show_status(f"Cannot use this outline.\n{outline_error}\nPress a key or click to retrace.")
-                figure.canvas.draw_idle()
-                figure.waitforbuttonpress(timeout=-1)
-                rough_line.remove()
+            if not clicks:
+                if len(outlines) >= minimum_outlines:
+                    break
+                notice = "Patch still open. Click around a nucleus first.\n"
                 continue
-            line = rough_line
-            show_status(f"Refinement failed.\n{error}\nPress a key to keep your unrefined outline, or click to retrace.")
-        else:
-            closed = np.vstack((points, points[0]))
-            line, = axes.plot(*closed.T, color="yellow")
-            show_status("Press a key to accept the yellow contour, or click to retrace.")
-        figure.canvas.draw_idle()
-        accepted = figure.waitforbuttonpress(timeout=-1)
-        if line is not rough_line:
-            rough_line.remove()
-        if accepted:
-            line.set_color("lime")
-            line.set_linestyle("-")
-            line.set_marker("")
-            outlines.append(points)
-        else:
-            line.remove()
+            notice = ""
+            closed = np.asarray([*clicks, clicks[0]])
+            rough_line, = axes.plot(*closed.T, color="cyan", linestyle="--", marker=".")
+            show_status("Refining outline…")
+            figure.canvas.draw()
+            try:
+                points = refine(clicks)
+                measure(gray, points)
+            except ValueError as error:
+                try:
+                    points = validate_outline(clicks, gray.shape)
+                    measure(gray, points)
+                except ValueError as outline_error:
+                    show_status(f"Cannot use this outline.\n{outline_error}\nPress a key or click to retrace.")
+                    figure.canvas.draw_idle()
+                    accept_trace(axes)
+                    rough_line.remove()
+                    continue
+                line = rough_line
+                show_status(f"Refinement failed.\n{error}\nPress a key to keep your unrefined outline, or click to retrace.")
+            else:
+                closed = np.vstack((points, points[0]))
+                line, = axes.plot(*closed.T, color="yellow")
+                show_status("Press a key to accept the yellow contour, or click to retrace.")
+            figure.canvas.draw_idle()
+            accepted = accept_trace(axes)
+            if line is not rough_line:
+                rough_line.remove()
+            if accepted:
+                line.set_color("lime")
+                line.set_linestyle("-")
+                line.set_marker("")
+                outlines.append(points)
+            else:
+                line.remove()
     if owns_window:
         plt.close(figure)
     return outlines
@@ -358,15 +479,17 @@ def main():
         for path in paths:
             if path.exists():
                 raise ValueError(f"Output already exists: {path}")
+        outline_path = args.outlines or args.final_contours
         with Image.open(args.image) as image:
             gray = np.asarray(image.convert("L"), dtype=float)
+            if outline_path is None and args.saved_outline is None:
+                rgb = np.asarray(image.convert("RGB"))
         gradients = (sobel(gray, axis=1) / 8, sobel(gray, axis=0) / 8)
 
         def refine(outline):
             """Refine one outline using this image's precomputed Sobel gradients."""
             return refine_snake(gray, outline, gradients=gradients)
 
-        outline_path = args.outlines or args.final_contours
         if args.saved_outline is not None:
             if args.outline_db is not None:
                 stored = load_outline(args.outline_db, args.saved_outline)
@@ -383,7 +506,7 @@ def main():
                 raise ValueError(f"Image {args.saved_outline} is stored as {stored.image_id}.")
             contours = [validate_outline(outline, gray.shape) for outline in stored.contours]
         elif outline_path is None:
-            contours = trace_interactively(gray, refine)
+            contours = trace_interactively(gray, refine, rgb=rgb)
         else:
             outlines = json.loads(outline_path.read_text())
             if not isinstance(outlines, list):

@@ -14,7 +14,10 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage
 
-from nuclear_features import FEATURES, measure, refine_snake, summarize, trace_interactively, validate_outline
+from nuclear_features import (
+    FEATURES, image_colour_toggle, measure, refine_snake, summarize,
+    trace_interactively, validate_outline,
+)
 from outline_store import (
     PROJECT_DIR, TEAM, iter_outlines, load_outline, load_team_outline, prepare_team_archives,
     replace_outline, save_outline, team_archived_numbers,
@@ -92,14 +95,14 @@ class Preview:
     def open(self):
         return self.plt.fignum_exists(self.figure.number)
 
-    def trace(self, gray, refine, title):
+    def trace(self, gray, refine, title, *, rgb=None):
         self.tracing = True
         self.image.set_anchor("C")
         self.values.set_visible(False)
         self.advance_text.set_text("")
         return trace_interactively(
             gray, refine, window_title=title, minimum_outlines=3,
-            axes=self.image, report_status=lambda text: print(text, flush=True),
+            axes=self.image, report_status=lambda text: print(text, flush=True), rgb=rgb,
         )
 
     def show(self, rgb, contours, summary, title, status, *, advance_prompt, editable=False):
@@ -182,7 +185,7 @@ class Preview:
         self.image.set_axis_off()
         self.values.set_axis_off()
         self.image.set_title(title, fontsize=9)
-        self.image.imshow(rgb, aspect="equal")
+        displayed = self.image.imshow(rgb, cmap="gray", vmin=0, vmax=255, aspect="equal")
         self.advance_text.set_text("")
         edit_instructions = "Click a green point to select its outline.\nDrag the point to adjust the shape."
         draw_instructions = (
@@ -365,8 +368,9 @@ class Preview:
             canvas.mpl_connect("close_event", lambda _: canvas.stop_event_loop()),
         ]
         try:
-            canvas.draw_idle()
-            canvas.start_event_loop(0)
+            with image_colour_toggle(displayed, gray, rgb):
+                canvas.draw_idle()
+                canvas.start_event_loop(0)
         finally:
             for handler in handlers:
                 canvas.mpl_disconnect(handler)
@@ -662,6 +666,7 @@ def run(args):
                     contours = preview.trace(
                         gray, lambda outline: refine_snake(gray, outline, gradients=gradients),
                         title=f"Trace nuclei · {index}/{len(images)} · {path.name}",
+                        rgb=rgb,
                     )
                     if not preview.open():
                         break

@@ -15,7 +15,7 @@
    .venv/bin/python main/batch_features.py --windowed
    ```
 
-4. Click around a nucleus and press **Enter** to refine it. Press a key to accept the yellow outline or click to retrace. After accepting at least three nuclei, press **Enter** with no points selected to save the patch in `results/`. Press **Enter** again to advance.
+4. Use **Colour** or **Black and white** at the top right to switch views. Click around a nucleus and press **Enter** to refine it. Press a key to accept the yellow outline or click to retrace. After accepting at least three nuclei, press **Enter** with no points selected to save the patch in `results/`. Press **Enter** again to advance.
 
 5. To edit one of your saved patches, include it in your range and click **Edit outlines**. You can drag points, select and delete an outline, or add outlines. Press **Enter** to add each new outline, then click **Finish outline** and **Save changes**. You can review teammates' outlines.
 
