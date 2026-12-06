@@ -4,8 +4,10 @@ import argparse
 import csv
 import fcntl
 import os
+import random
 import shutil
 import sqlite3
+from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -583,24 +585,72 @@ def format_ranges(numbers):
     return ", ".join(str(start) if start == end else f"{start}–{end}" for start, end in ranges) or "None"
 
 
-def ask_assignment(image_count, completed):
+def ask_annotator(completed):
     print(f"Images already labelled: {format_ranges(completed)}", flush=True)
     names = {name.casefold(): name for name in TEAM}
     while True:
         name = names.get(input(f"Your name ({', '.join(TEAM)}): ").strip().casefold())
         if name is not None:
-            break
+            return name
         print("Enter one of the four team names.")
+
+
+def ask_saved_patches(available, image_count):
+    """Select saved patches in numeric order, or return to batch labelling."""
+    if not available:
+        return None
+    print(f"Saved outline images: {format_ranges(available)}", flush=True)
     while True:
-        selection = input(f"Inclusive image range (1–{image_count}, e.g. 1-25): ").replace("–", "-")
+        selection = input(
+            "Enter a saved image number or range (e.g. 3 or 3-5), "
+            "or press Enter to label your batch: "
+        ).strip()
+        if not selection:
+            return None
+        first, separator, last = selection.replace("–", "-").partition("-")
         try:
-            start, end = map(int, selection.split("-"))
+            start = int(first)
+            end = int(last) if separator else start
         except ValueError:
-            print("Enter two image numbers separated by a hyphen, such as 1-25.")
+            print("Enter one image number or an inclusive range such as 3-5.")
             continue
-        if 1 <= start <= end <= image_count:
-            return name, start, end
-        print(f"Choose a start and end between 1 and {image_count}, with the start first.")
+        if not 1 <= start <= end <= image_count:
+            print(f"Choose image numbers from 1 to {image_count}, with the start first.")
+            continue
+        selected = sorted(number for number in available if start <= number <= end)
+        if selected:
+            return selected
+        print("That selection contains no saved outlines.")
+
+
+def assigned_batch(name, image_count):
+    """Give each teammate a contiguous range of the existing image numbers."""
+    position = TEAM.index(name)
+    size, extra = divmod(image_count, len(TEAM))
+    first = 1 + position * size + min(position, extra)
+    return range(first, first + size + (position < extra))
+
+
+def mixed_patch_order(numbers, images):
+    """Randomise the patches and switch diagnoses while another is available."""
+    by_diagnosis = defaultdict(list)
+    for number in numbers:
+        diagnosis = DIAGNOSES.get(images[number - 1].parent.name, "")
+        by_diagnosis[diagnosis].append(number)
+    for group in by_diagnosis.values():
+        random.shuffle(group)
+
+    ordered = []
+    previous = None
+    while by_diagnosis:
+        choices = [diagnosis for diagnosis in by_diagnosis if diagnosis != previous] or list(by_diagnosis)
+        weights = [len(by_diagnosis[diagnosis]) for diagnosis in choices]
+        previous = random.choices(choices, weights=weights, k=1)[0]
+        group = by_diagnosis[previous]
+        ordered.append(group.pop())
+        if not group:
+            del by_diagnosis[previous]
+    return ordered
 
 
 def run(args):
@@ -620,24 +670,39 @@ def run(args):
         return recalculate_features(RESULTS_DIR, archives, paths, images, image_numbers)
     with lock_results(RESULTS_DIR):
         completed = completed_numbers(paths.values(), image_numbers)
-    name, start, end = ask_assignment(len(images), completed)
+    name = ask_annotator(completed)
     with lock_results(RESULTS_DIR):
         completed = completed_numbers(paths.values(), image_numbers)
         archived = team_archived_numbers(archives)
-    pending = [
-        number for number in range(start, end + 1)
-        if (number not in completed or number in archived)
-        and (not args.binary_only or DIAGNOSES.get(images[number - 1].parent.name) in BINARY_DIAGNOSES)
-    ]
+    eligible = {
+        number for number, path in enumerate(images, 1)
+        if not args.binary_only or DIAGNOSES.get(path.parent.name) in BINARY_DIAGNOSES
+    }
+    pending = ask_saved_patches(archived & eligible, len(images))
+    reviewing = pending is not None
+    if reviewing:
+        end_message = "Reached the end of your saved outline selection."
+    else:
+        batch = assigned_batch(name, len(images))
+        if not batch:
+            print(f"No images assigned to {name}.")
+            return 0
+        batch_range = f"{batch[0]}–{batch[-1]}"
+        print(f"{name}'s assigned batch: images {batch_range}.", flush=True)
+        pending = mixed_patch_order(eligible.intersection(batch) - completed - archived, images)
+        end_message = f"Reached the end of your batch ({batch_range})."
     if not pending:
-        print(f"Reached the end of your image range ({start}–{end}). No matching patches to trace or review.")
+        print(f"{end_message} No unlabelled patches match this batch.")
         return 0
 
     output_path = paths[name]
     archive = archives[name]
     preview = Preview(fullscreen=not args.windowed)
     saved = edited_count = failed = 0
-    print(f"Saving new feature rows to {output_path}. Patches to trace or review: {len(pending)}.", flush=True)
+    if reviewing:
+        print(f"Saved patches selected: {len(pending)}.", flush=True)
+    else:
+        print(f"Saving new feature rows to {output_path}. Patches to trace: {len(pending)}.", flush=True)
     try:
         for index in pending:
             if not preview.open():
@@ -645,7 +710,9 @@ def run(args):
             with lock_results(RESULTS_DIR):
                 already_saved = index in completed_numbers(paths.values(), image_numbers)
                 stored = load_team_outline(archives, index)
-            if already_saved and stored is None:
+            if reviewing and stored is None:
+                continue
+            if not reviewing and (already_saved or stored is not None):
                 continue
             path, image_id = images[index - 1], image_ids[index - 1]
             if stored and (stored.image_id != image_id or stored.annotator not in paths):
@@ -700,7 +767,7 @@ def run(args):
                                 stored = load_outline(archive, index)
                             saved += 1
             advance_prompt = (
-                "Reached the end of your image range. Press Enter to close."
+                f"{end_message} Press Enter to close."
                 if index == pending[-1] else "Press Enter for the next patch"
             )
             title = f"{index}/{len(images)} · {path.name}"
@@ -739,7 +806,7 @@ def run(args):
                         status = "Another run saved edits. Showing its latest outlines."
 
         else:
-            print(f"Reached the end of your image range ({start}–{end}).")
+            print(end_message)
     finally:
         if preview.open():
             preview.plt.close(preview.figure)
