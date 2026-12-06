@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy.ndimage import sobel
 
-from outline_store import DEFAULT_OUTLINE_DB, load_outline
+from outline_store import LEGACY_OUTLINE_FILENAME, PROJECT_DIR, load_outline, load_team_outline, team_archive_paths
 
 
 FEATURES = (
@@ -341,8 +341,8 @@ def main():
     source.add_argument("--final-contours", type=Path, help="JSON array of reviewed contours, measured as-is")
     source.add_argument("--saved-outline", type=int, metavar="NUMBER",
                         help="Measure the accepted contours for this image number in the team's archive")
-    parser.add_argument("--outline-db", type=Path, default=DEFAULT_OUTLINE_DB,
-                        help="Shared outline archive used with --saved-outline")
+    parser.add_argument("--outline-db", type=Path,
+                        help="Specific database to search with --saved-outline (default: all team archives)")
     parser.add_argument("--per-nucleus-only", action="store_true", help="Allow fewer than three nuclei")
     parser.add_argument("--worst", choices=("top3", "largest"), default="top3")
     args = parser.parse_args()
@@ -368,7 +368,14 @@ def main():
 
         outline_path = args.outlines or args.final_contours
         if args.saved_outline is not None:
-            stored = load_outline(args.outline_db, args.saved_outline)
+            if args.outline_db is not None:
+                stored = load_outline(args.outline_db, args.saved_outline)
+            else:
+                results = PROJECT_DIR / "results"
+                stored = load_team_outline(team_archive_paths(results), args.saved_outline)
+                legacy = results / LEGACY_OUTLINE_FILENAME
+                if stored is None and legacy.is_file():
+                    stored = load_outline(legacy, args.saved_outline)
             if stored is None:
                 raise ValueError(f"No archived outlines for image {args.saved_outline}.")
             id_parts = Path(stored.image_id).parts

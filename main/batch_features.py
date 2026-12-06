@@ -16,8 +16,8 @@ from scipy import ndimage
 
 from nuclear_features import FEATURES, measure, refine_snake, summarize, trace_interactively, validate_outline
 from outline_store import (
-    OUTLINE_FILENAME, PROJECT_DIR, archived_numbers, initialize, iter_outlines, load_outline,
-    replace_outline, save_outline,
+    PROJECT_DIR, TEAM, iter_outlines, load_outline, load_team_outline, prepare_team_archives,
+    replace_outline, save_outline, team_archived_numbers,
 )
 
 
@@ -31,7 +31,6 @@ PATCH_LABELS = {
 DIAGNOSES = {folder: label for folder, (label, _) in PATCH_LABELS.items()}
 BINARY_DIAGNOSES = {"C2", "C5"}
 STATISTICS = ("mean", "se", "worst")
-TEAM = ("Andreea", "Seb", "Ehsan", "Olivia")
 COLUMNS = ["Number", "ID", "Diagnosis"] + [
     f"{feature}_{statistic}" for statistic in STATISTICS for feature in FEATURES
 ]
@@ -469,14 +468,17 @@ def draw_outlined_image(rgb, contours):
 def save_outlined_image(rgb, contours, number, image_id):
     destination = outlined_image_path(number, image_id)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    outlined = draw_outlined_image(rgb, contours)
     if destination.exists():
-        return destination
+        with Image.open(destination) as existing:
+            if np.array_equal(np.asarray(existing), np.asarray(outlined)):
+                return destination
 
     temporary = NamedTemporaryFile(dir=destination.parent, suffix=".png", delete=False)
     temporary_path = Path(temporary.name)
     try:
         with temporary:
-            draw_outlined_image(rgb, contours).save(temporary, format="PNG")
+            outlined.save(temporary, format="PNG")
         temporary_path.replace(destination)
     finally:
         temporary_path.unlink(missing_ok=True)
@@ -527,12 +529,12 @@ def save_outline_edit(archive, csv_path, image_numbers, stored, row, rgb, contou
     return True
 
 
-def recalculate_features(archive, paths, images, image_numbers):
+def recalculate_features(directory, archives, paths, images, image_numbers):
     """Replace feature rows for archived patches while retaining older rows without contours."""
-    with lock_results(archive.parent):
-        archived = archived_numbers(archive)
+    with lock_results(directory):
+        archived = team_archived_numbers(archives)
         if not archived:
-            print(f"No saved outlines in {archive}.")
+            print(f"No saved outlines in {directory}.")
             return 0
 
         updated = {}
@@ -544,21 +546,22 @@ def recalculate_features(archive, paths, images, image_numbers):
             retained += len(updated[name])
             if len(rows) != len(updated[name]):
                 changed.add(name)
-        for number, stored in iter_outlines(archive):
-            if image_numbers.get(stored.image_id) != number or stored.annotator not in paths:
-                raise ValueError(f"Stored outline for image {number} does not match the patch or team.")
-            path = images[number - 1]
-            try:
-                with Image.open(path) as image:
-                    gray = np.asarray(image.convert("L"), dtype=float)
-                summary = summarize([measure(gray, contour) for contour in stored.contours])
-            except (OSError, ValueError) as error:
-                raise ValueError(f"Could not recalculate image {number} ({stored.image_id}). {error}") from error
-            diagnosis = DIAGNOSES.get(path.parent.name, "")
-            updated[stored.annotator].append({"Number": number, "ID": stored.image_id, "Diagnosis": diagnosis, **summary})
-            changed.add(stored.annotator)
+        for name, archive in archives.items():
+            for number, stored in iter_outlines(archive):
+                if image_numbers.get(stored.image_id) != number or stored.annotator != name:
+                    raise ValueError(f"Stored outline for image {number} does not match the patch or annotator.")
+                path = images[number - 1]
+                try:
+                    with Image.open(path) as image:
+                        gray = np.asarray(image.convert("L"), dtype=float)
+                    summary = summarize([measure(gray, contour) for contour in stored.contours])
+                except (OSError, ValueError) as error:
+                    raise ValueError(f"Could not recalculate image {number} ({stored.image_id}). {error}") from error
+                diagnosis = DIAGNOSES.get(path.parent.name, "")
+                updated[name].append({"Number": number, "ID": stored.image_id, "Diagnosis": diagnosis, **summary})
+                changed.add(name)
 
-        replace_feature_csvs(archive.parent, {
+        replace_feature_csvs(directory, {
             paths[name]: sorted(updated[name], key=lambda row: int(row["Number"]))
             for name in sorted(changed)
         })
@@ -606,18 +609,17 @@ def run(args):
     image_ids = [path.relative_to(args.patches).as_posix() for path in images]
     image_numbers = {image_id: number for number, image_id in enumerate(image_ids, 1)}
     paths = create_team_files(RESULTS_DIR)
-    archive = RESULTS_DIR / OUTLINE_FILENAME
     with lock_results(RESULTS_DIR):
-        initialize(archive)
+        archives = prepare_team_archives(RESULTS_DIR)
         update_diagnosis_labels(RESULTS_DIR, paths.values(), image_numbers)
     if args.recalculate:
-        return recalculate_features(archive, paths, images, image_numbers)
+        return recalculate_features(RESULTS_DIR, archives, paths, images, image_numbers)
     with lock_results(RESULTS_DIR):
         completed = completed_numbers(paths.values(), image_numbers)
     name, start, end = ask_assignment(len(images), completed)
     with lock_results(RESULTS_DIR):
         completed = completed_numbers(paths.values(), image_numbers)
-        archived = archived_numbers(archive)
+        archived = team_archived_numbers(archives)
     pending = [
         number for number in range(start, end + 1)
         if (number not in completed or number in archived)
@@ -628,6 +630,7 @@ def run(args):
         return 0
 
     output_path = paths[name]
+    archive = archives[name]
     preview = Preview(fullscreen=not args.windowed)
     saved = edited_count = failed = 0
     print(f"Saving new feature rows to {output_path}. Patches to trace or review: {len(pending)}.", flush=True)
@@ -637,7 +640,7 @@ def run(args):
                 break
             with lock_results(RESULTS_DIR):
                 already_saved = index in completed_numbers(paths.values(), image_numbers)
-                stored = load_outline(archive, index)
+                stored = load_team_outline(archives, index)
             if already_saved and stored is None:
                 continue
             path, image_id = images[index - 1], image_ids[index - 1]
@@ -671,20 +674,21 @@ def run(args):
                 failed += 1
                 print(f"[{index}/{len(images)}] {image_id}: {status}", flush=True)
             else:
-                if already_saved:
-                    save_outlined_image(rgb, contours, index, image_id)
+                if already_saved or (stored and stored.annotator != name):
+                    with lock_results(RESULTS_DIR):
+                        if load_team_outline(archives, index) == stored:
+                            save_outlined_image(rgb, contours, index, image_id)
                 else:
                     with lock_results(RESULTS_DIR):
                         if index in completed_numbers(paths.values(), image_numbers):
                             status = f"Image {index} was already saved by another run."
                         else:
                             if stored is None:
-                                if load_outline(archive, index) is not None:
+                                if load_team_outline(archives, index) is not None:
                                     raise ValueError(f"Image {index} was archived by another run. Restart to reuse its outlines.")
                                 save_outline(archive, index, image_id, name, contours)
                             save_outlined_image(rgb, contours, index, image_id)
-                            csv_path = paths[stored.annotator] if stored else output_path
-                            with csv_path.open("a", newline="", encoding="utf-8") as output:
+                            with output_path.open("a", newline="", encoding="utf-8") as output:
                                 writer = csv.DictWriter(output, fieldnames=COLUMNS)
                                 writer.writerow({"Number": index, "ID": image_id, "Diagnosis": diagnosis, **summary})
                             if stored is None:
@@ -698,7 +702,8 @@ def run(args):
             while preview.show(
                 rgb, contours, summary, title,
                 f"Dataset patch label: {patch_label}\n{status}",
-                advance_prompt=advance_prompt, editable=stored is not None and summary is not None,
+                advance_prompt=advance_prompt,
+                editable=stored is not None and stored.annotator == name and summary is not None,
             ):
                 if not preview.open():
                     break
