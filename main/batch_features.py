@@ -11,6 +11,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from time import sleep
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -38,6 +39,11 @@ BINARY_DIAGNOSES = {"C2", "C5"}
 STATISTICS = ("mean", "se", "worst")
 COLUMNS = ["Number", "ID", "Diagnosis"] + [
     f"{feature}_{statistic}" for statistic in STATISTICS for feature in FEATURES
+]
+COMBINED_COLUMNS = COLUMNS[:3] + [
+    f"{feature.replace(' ', '_')}{number}"
+    for number in range(1, len(STATISTICS) + 1)
+    for feature in FEATURES
 ]
 RESULTS_DIR = PROJECT_DIR / "results"
 
@@ -425,6 +431,48 @@ def completed_numbers(paths, image_numbers):
     return {int(row["Number"]) for path in paths for row in feature_rows(path, image_numbers)}
 
 
+def refresh_combined_csv(directory):
+    """Rebuild the combined export while the caller holds the results lock."""
+    with TemporaryDirectory(dir=directory, prefix=".combined-") as temporary:
+        staged = Path(temporary) / "combined.csv"
+        with staged.open("w", newline="", encoding="utf-8") as output:
+            writer = csv.writer(output, lineterminator="\n")
+            writer.writerow(COMBINED_COLUMNS)
+            for name in sorted(TEAM):
+                path = directory / f"{name}.csv"
+                with path.open(newline="", encoding="utf-8-sig") as source:
+                    reader = csv.reader(source, strict=True)
+                    if next(reader, None) != COLUMNS:
+                        raise ValueError(f"Unexpected feature CSV header in {path}.")
+                    for row in reader:
+                        if not row:
+                            continue
+                        if len(row) != len(COLUMNS):
+                            raise ValueError(f"Incomplete feature row at line {reader.line_num} in {path}.")
+                        writer.writerow(row)
+        staged.replace(directory / "combined.csv")
+
+
+def watch_team_csvs(directory):
+    paths = create_team_files(directory)
+    previous = None
+    last_error = None
+    while True:
+        try:
+            with lock_results(directory):
+                versions = [path.stat() for path in paths.values()]
+                current = [(info.st_ino, info.st_size, info.st_mtime_ns) for info in versions]
+                if current != previous or not (directory / "combined.csv").exists():
+                    refresh_combined_csv(directory)
+                    previous = current
+            last_error = None
+        except (OSError, ValueError, csv.Error) as error:
+            if str(error) != last_error:
+                print(f"Could not refresh combined.csv. {error}", flush=True)
+                last_error = str(error)
+        sleep(1)
+
+
 def replace_feature_csvs(directory, updates):
     """Stage every updated CSV before replacing any of the team's files."""
     if not updates:
@@ -532,6 +580,7 @@ def save_outline_edit(archive, csv_path, image_numbers, stored, row, rgb, contou
                     else:
                         target.unlink(missing_ok=True)
                 raise
+        refresh_combined_csv(archive.parent)
     return True
 
 
@@ -571,6 +620,7 @@ def recalculate_features(directory, archives, paths, images, image_numbers):
             paths[name]: sorted(updated[name], key=lambda row: int(row["Number"]))
             for name in sorted(changed)
         })
+        refresh_combined_csv(directory)
     print(f"Recalculated {len(archived)} archived patches. Kept {retained} existing rows without saved outlines.")
     return 0
 
@@ -631,6 +681,22 @@ def assigned_batch(name, image_count):
     return range(first, first + size + (position < extra))
 
 
+def ask_diagnosis(binary_only):
+    options = {
+        code: description for code, description in PATCH_LABELS.values()
+        if not binary_only or code in BINARY_DIAGNOSES
+    }
+    for code, description in options.items():
+        print(f"{code} — {description}")
+    while True:
+        selection = input(
+            f"Diagnosis to label ({', '.join(options)}), or press Enter for all: "
+        ).strip().upper()
+        if not selection or selection in options:
+            return selection
+        print("Enter one of the listed diagnosis codes.")
+
+
 def mixed_patch_order(numbers, images):
     """Randomise the patches and switch diagnoses while another is available."""
     by_diagnosis = defaultdict(list)
@@ -666,6 +732,7 @@ def run(args):
     with lock_results(RESULTS_DIR):
         archives = prepare_team_archives(RESULTS_DIR)
         update_diagnosis_labels(RESULTS_DIR, paths.values(), image_numbers)
+        refresh_combined_csv(RESULTS_DIR)
     if args.recalculate:
         return recalculate_features(RESULTS_DIR, archives, paths, images, image_numbers)
     with lock_results(RESULTS_DIR):
@@ -689,7 +756,17 @@ def run(args):
             return 0
         batch_range = f"{batch[0]}–{batch[-1]}"
         print(f"{name}'s assigned batch: images {batch_range}.", flush=True)
-        pending = mixed_patch_order(eligible.intersection(batch) - completed - archived, images)
+        diagnosis_filter = ask_diagnosis(args.binary_only)
+        candidates = eligible.intersection(batch) - completed - archived
+        if diagnosis_filter:
+            candidates = {
+                number for number in candidates
+                if DIAGNOSES.get(images[number - 1].parent.name) == diagnosis_filter
+            }
+            if not candidates:
+                print(f"No unlabelled {diagnosis_filter} patches in your assigned batch.")
+                return 0
+        pending = mixed_patch_order(candidates, images)
         end_message = f"Reached the end of your batch ({batch_range})."
     if not pending:
         print(f"{end_message} No unlabelled patches match this batch.")
@@ -763,6 +840,7 @@ def run(args):
                             with output_path.open("a", newline="", encoding="utf-8") as output:
                                 writer = csv.DictWriter(output, fieldnames=COLUMNS)
                                 writer.writerow({"Number": index, "ID": image_id, "Diagnosis": diagnosis, **summary})
+                            refresh_combined_csv(RESULTS_DIR)
                             if stored is None:
                                 stored = load_outline(archive, index)
                             saved += 1
@@ -822,12 +900,20 @@ def main():
     parser.add_argument("--manual", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--windowed", action="store_true", help="Open tracing in a regular desktop window")
     parser.add_argument("--binary-only", action="store_true", help="Process only C2 (II) and C5 (V) patches")
-    parser.add_argument("--recalculate", action="store_true",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--recalculate", action="store_true",
                         help="Update team CSVs from every saved outline without opening the tracing window")
+    modes.add_argument("--watch-csvs", action="store_true",
+                       help="Refresh combined.csv when a team CSV changes, without opening the tracing window")
     args = parser.parse_args()
     if args.recalculate and args.binary_only:
         parser.error("--recalculate processes the full archive. Omit --binary-only.")
     try:
+        if args.watch_csvs:
+            try:
+                watch_team_csvs(RESULTS_DIR)
+            except KeyboardInterrupt:
+                return 0
         return run(args)
     except EOFError:
         parser.exit(1, "No assignment entered. Run the program in an interactive terminal.\n")

@@ -9,7 +9,7 @@
    .venv/bin/python -m pip install -r main/requirements.txt
    ```
 
-3. Start the programme and enter your name. When prompted, press **Enter** to label unlabelled patches in your assigned batch. Batches go to Andreea, Seb, Ehsan and Olivia in that order. The programme randomises the patches and mixes diagnoses where possible.
+3. Start the programme and enter your name. At the saved-image prompt, press **Enter** to label unlabelled patches in your assigned batch. Then enter a diagnosis code (**C1**, **C2**, **C3**, **C4** or **C5**) to see only patches in that category, or press **Enter** to label across diagnoses. Batches go to Andreea, Seb, Ehsan and Olivia in that order. The programme randomises the patches and mixes diagnoses where possible.
 
    ```bash
    .venv/bin/python main/batch_features.py --windowed
@@ -34,3 +34,9 @@
    ```
 
    Commit and push those two files. The programme can regenerate PNG previews from the shared results.
+
+The programme refreshes `results/combined.csv` when it starts and after saving labels, editing outlines, or recalculating features. To also pick up changes made outside the programme, such as after a Git pull, keep this command running in a separate terminal.
+
+```bash
+.venv/bin/python main/batch_features.py --watch-csvs
+```
