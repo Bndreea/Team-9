@@ -2,3 +2,6 @@ numpy
 scipy
 Pillow
 matplotlib
+joblib
+pandas
+scikit-learn==1.7.2

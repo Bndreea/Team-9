@@ -9,7 +9,7 @@
    .venv/bin/python -m pip install -r main/requirements.txt
    ```
 
-3. Start the programme and enter your name. At the saved-image prompt, press **Enter** to label unlabelled patches in your assigned batch. Then enter a diagnosis code (**C1**, **C2**, **C3**, **C4** or **C5**) to see only patches in that category, or press **Enter** to label across diagnoses. Batches go to Andreea, Seb, Ehsan and Olivia in that order. The programme randomises the patches and mixes diagnoses where possible.
+3. Start the programme and enter your name. Choose **MGG** or **PAP**, then choose a diagnosis code (**C1**, **C2**, **C3**, **C4** or **C5**). Press **Enter** to skip either filter. Both filters apply to saved and unlabelled patches. At the saved-image prompt, select a saved image or range, or press **Enter** to label unlabelled patches in your assigned batch. Batches go to Andreea, Seb, Ehsan and Olivia in that order. The programme randomises the patches and mixes diagnoses where possible.
 
    ```bash
    .venv/bin/python main/batch_features.py --windowed
@@ -34,6 +34,8 @@
    ```
 
    Commit and push those two files. The programme can regenerate PNG previews from the shared results.
+
+If `ml_models/wdbc_logicstics_model.pkl` contains your saved Group9 classifier, the preview shows its binary prediction after feature extraction and when reviewing or editing saved outlines. The programme fits the scaler once per session on complete C2/C5 rows in `results/combined.csv`, following the external validation notebook. New patches can receive predictions as soon as their features are available. Only use a model file you trust.
 
 The programme refreshes `results/combined.csv` when it starts and after saving labels, editing outlines, or recalculating features. To also pick up changes made outside the programme, such as after a Git pull, keep this command running in a separate terminal.
 

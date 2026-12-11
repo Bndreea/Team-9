@@ -210,11 +210,11 @@ def measure(gray, contour):
     indent = depth > 1e-9  # Ignore floating-point noise at zero depth.
     return {
         "radius": radii.mean(),
-        "texture": gray[interior].var(),
+        "texture": gray[interior].std(),
         "perimeter": length,
         "area": area,
         "smoothness": np.abs(radial_difference).sum() / length,
-        "compactness": length**2 / area,
+        "compactness": length**2 / area - 1.0,
         "concavity": np.where(indent, depth, 0).mean(),
         "concave points": int(indent.sum()),
         "symmetry": asymmetry(points),

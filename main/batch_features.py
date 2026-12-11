@@ -36,6 +36,7 @@ PATCH_LABELS = {
 }
 DIAGNOSES = {folder: label for folder, (label, _) in PATCH_LABELS.items()}
 BINARY_DIAGNOSES = {"C2", "C5"}
+STAIN_SUFFIXES = {"MGG": "M", "PAP": "P"}
 STATISTICS = ("mean", "se", "worst")
 COLUMNS = ["Number", "ID", "Diagnosis"] + [
     f"{feature}_{statistic}" for statistic in STATISTICS for feature in FEATURES
@@ -46,6 +47,49 @@ COMBINED_COLUMNS = COLUMNS[:3] + [
     for feature in FEATURES
 ]
 RESULTS_DIR = PROJECT_DIR / "results"
+LOGISTIC_MODEL_PATH = PROJECT_DIR / "ml_models" / "wdbc_logicstics_model.pkl"
+
+
+def load_logistic_predictor(model_path, combined_path):
+    """Use the same external-data scaling as the validation notebook."""
+    if not model_path.is_file():
+        return None
+    try:
+        import joblib
+        import pandas as pd
+        from sklearn.preprocessing import StandardScaler
+
+        model = joblib.load(model_path)["model"]
+        features = list(model.feature_names_in_)
+        feature_map = dict(zip(COMBINED_COLUMNS[3:], COLUMNS[3:]))
+        summary_keys = [feature_map[feature] for feature in features]
+        if set(model.classes_) != {0, 1}:
+            raise ValueError("Expected a binary model with classes 0 (benign) and 1 (malignant).")
+        reference = pd.read_csv(combined_path)
+        reference = reference.loc[reference["Diagnosis"].isin(BINARY_DIAGNOSES), features]
+        reference = reference.loc[np.isfinite(reference.to_numpy(dtype=float)).all(axis=1)]
+        if len(reference) < 2:
+            raise ValueError("At least two complete C2/C5 reference rows are needed for scaling.")
+        scaler = StandardScaler().fit(reference)
+    except Exception as error:
+        print(f"Logistic regression predictions unavailable: {error}", flush=True)
+        return None
+
+    def predict(summary):
+        try:
+            values = [summary[key] for key in summary_keys]
+            if not np.isfinite(values).all():
+                return ""
+            row = pd.DataFrame([values], columns=features)
+            scaled = pd.DataFrame(scaler.transform(row), columns=features)
+            prediction = model.predict(scaled)[0]
+        except (KeyError, TypeError, ValueError) as error:
+            print(f"Could not predict this patch: {error}", flush=True)
+            return ""
+        label = {0: "B (Benign)", 1: "M (Malignant)"}[prediction]
+        return f"Logistic regression prediction: {label}"
+
+    return predict
 
 
 class Preview:
@@ -182,7 +226,7 @@ class Preview:
                 edit_button.disconnect(edit_handler)
         return edit
 
-    def edit_contours(self, rgb, gray, contours, title):
+    def edit_contours(self, rgb, gray, contours, title, *, prediction=""):
         """Let the user move, add, or delete outlines before validating and saving."""
         from matplotlib.widgets import Button
 
@@ -192,7 +236,7 @@ class Preview:
         self.values.clear()
         self.image.set_axis_off()
         self.values.set_axis_off()
-        self.image.set_title(title, fontsize=9)
+        self.image.set_title("\n".join(filter(None, (title, prediction))), fontsize=9)
         displayed = self.image.imshow(rgb, cmap="gray", vmin=0, vmax=255, aspect="equal")
         self.advance_text.set_text("")
         edit_instructions = "Click a green point to select its outline.\nDrag the point to adjust the shape."
@@ -645,6 +689,14 @@ def ask_annotator(completed):
         print("Enter one of the four team names.")
 
 
+def ask_stain():
+    while True:
+        selection = input("Stain (MGG or PAP), or press Enter for all: ").strip().upper()
+        if not selection or selection in STAIN_SUFFIXES:
+            return selection
+        print("Enter MGG or PAP, or press Enter for all.")
+
+
 def ask_saved_patches(available, image_count):
     """Select saved patches in numeric order, or return to batch labelling."""
     if not available:
@@ -741,11 +793,22 @@ def run(args):
     with lock_results(RESULTS_DIR):
         completed = completed_numbers(paths.values(), image_numbers)
         archived = team_archived_numbers(archives)
-    eligible = {
-        number for number, path in enumerate(images, 1)
-        if not args.binary_only or DIAGNOSES.get(path.parent.name) in BINARY_DIAGNOSES
-    }
-    pending = ask_saved_patches(archived & eligible, len(images))
+    stain = ask_stain()
+    stain_suffix = STAIN_SUFFIXES.get(stain, "")
+    diagnosis_filter = ask_diagnosis(args.binary_only)
+    eligible = set()
+    for number, (path, image_id) in enumerate(zip(images, image_ids), 1):
+        diagnosis = DIAGNOSES.get(path.parent.name)
+        if args.binary_only and diagnosis not in BINARY_DIAGNOSES:
+            continue
+        if diagnosis_filter and diagnosis != diagnosis_filter:
+            continue
+        if image_id.split("/", 1)[0].endswith(stain_suffix):
+            eligible.add(number)
+    saved_matches = archived & eligible
+    if (stain or diagnosis_filter) and not saved_matches:
+        print("No saved patches match the current filters.")
+    pending = ask_saved_patches(saved_matches, len(images))
     reviewing = pending is not None
     if reviewing:
         end_message = "Reached the end of your saved outline selection."
@@ -756,24 +819,16 @@ def run(args):
             return 0
         batch_range = f"{batch[0]}–{batch[-1]}"
         print(f"{name}'s assigned batch: images {batch_range}.", flush=True)
-        diagnosis_filter = ask_diagnosis(args.binary_only)
         candidates = eligible.intersection(batch) - completed - archived
-        if diagnosis_filter:
-            candidates = {
-                number for number in candidates
-                if DIAGNOSES.get(images[number - 1].parent.name) == diagnosis_filter
-            }
-            if not candidates:
-                print(f"No unlabelled {diagnosis_filter} patches in your assigned batch.")
-                return 0
         pending = mixed_patch_order(candidates, images)
         end_message = f"Reached the end of your batch ({batch_range})."
     if not pending:
-        print(f"{end_message} No unlabelled patches match this batch.")
+        print("No unlabelled patches in your assigned batch match the current filters.")
         return 0
 
     output_path = paths[name]
     archive = archives[name]
+    predict = load_logistic_predictor(LOGISTIC_MODEL_PATH, RESULTS_DIR / "combined.csv")
     preview = Preview(fullscreen=not args.windowed)
     saved = edited_count = failed = 0
     if reviewing:
@@ -849,15 +904,16 @@ def run(args):
                 if index == pending[-1] else "Press Enter for the next patch"
             )
             title = f"{index}/{len(images)} · {path.name}"
-            while preview.show(
-                rgb, contours, summary, title,
-                f"Dataset patch label: {patch_label}\n{status}",
-                advance_prompt=advance_prompt,
-                editable=stored is not None and stored.annotator == name and summary is not None,
-            ):
-                if not preview.open():
+            while preview.open():
+                prediction = predict(summary) if predict is not None and summary is not None else ""
+                details = "\n".join(filter(None, (f"Dataset patch label: {patch_label}", prediction, status)))
+                if not preview.show(
+                    rgb, contours, summary, title, details,
+                    advance_prompt=advance_prompt,
+                    editable=stored is not None and stored.annotator == name and summary is not None,
+                ) or not preview.open():
                     break
-                edit = preview.edit_contours(rgb, gray, contours, title)
+                edit = preview.edit_contours(rgb, gray, contours, title, prediction=prediction)
                 if edit is None:
                     continue
                 edited, updated_summary = edit
@@ -878,6 +934,7 @@ def run(args):
                     stored = load_outline(archive, index)
                     if stored is None:
                         status = "The archived outlines were removed during editing."
+                        summary = None
                     else:
                         contours = stored.contours
                         summary = summarize([measure(gray, contour) for contour in contours])
