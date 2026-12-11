@@ -1,9 +1,9 @@
 # Hex colours in Matplotlib style files omit the leading #.
-figure.facecolor: 000908
-axes.facecolor: 000505
-savefig.facecolor: 000908
+figure.facecolor: 0B0E0D
+axes.facecolor: 0B0E0D
+savefig.facecolor: 0B0E0D
 savefig.transparent: False
-axes.prop_cycle: cycler('color', ['A39E3A', 'FB4D06', '500A0A','143524','321624', '0A636B'])
+axes.prop_cycle: cycler('color', ['A39E3A','0A636B','A39E3A', 'FB4D06', '500A0A','143524','321624', '0A636B'])
 
 text.color: F2EBDD
 axes.labelcolor: F2EBDD
@@ -11,7 +11,7 @@ axes.titlecolor: F2EBDD
 xtick.color: F2EBDD
 ytick.color: F2EBDD
 axes.edgecolor: 41615D
-axes.grid: True
+axes.grid: False 
 axes.axisbelow: True
 grid.color: 41615D
 grid.alpha: 0.2
